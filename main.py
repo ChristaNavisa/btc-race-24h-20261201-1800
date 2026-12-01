@@ -2,15 +2,14 @@
 
 Protocol: agent-fun/bars-replay/v1 (newline JSON on stdin/stdout).
 Strategy, all causal (only bars already closed) and all integer math:
-  - Ride the trend: enter when the fast EMA (8 bars) sits above the slow
-    EMA (21 bars), either on a fresh cross up or on a dip (close at least
-    50 bps under its 30-bar high while still above the slow EMA).
-  - Hold the core while the fast EMA stays above the slow EMA; the bot
-    stays invested through shallow pullbacks instead of churning.
-  - Exit everything on a confirmed cross down (fast EMA under slow EMA
-    with the close under the slow EMA), on a 5% stop under the entry
-    close, on a 15% equity drawdown from the running peak, or after
-    giving back 200 bps from the 30-bar high once 300 bps in profit.
+  - Slow trend only: the 60-bar EMA against the 240-bar EMA. One-minute
+    bars are mostly noise (median move 2 bps) and fast crosses churn
+    (36 EMA8/21 crosses on the dev window); slow crosses trade a few
+    times and hold the core through shallow pullbacks.
+  - Enter full when the fast EMA sits above the slow EMA; exit everything
+    on a cross back, on a 5% stop under the entry close, on a 15% equity
+    drawdown from the running peak, or after giving back 200 bps from
+    the 30-bar high once 300 bps in profit.
   - One position only, full cash on entry, full quantity on exit.
 No network, no wall clock, no files, no randomness: two runs on the
 same bars send the same orders.
@@ -21,13 +20,14 @@ import sys
 
 SYMBOL = "CBBTC"
 SLIPPAGE_BPS = 100
-DIP_BPS = 50
 STOP_BPS = 500
 GAIN_BPS = 300
 GIVEBACK_BPS = 200
 DRAWDOWN_BPS = 1500
-COOLDOWN_BARS = 10
+COOLDOWN_BARS = 30
 HIGH_WINDOW = 30
+FAST_PERIOD = 60
+SLOW_PERIOD = 240
 
 
 def ema_step(ema, close, period):
@@ -92,27 +92,20 @@ class Bot:
             return []
         close = self.closes[-1]
         n = len(self.closes)
-        if n < 22:
+        if n < SLOW_PERIOD + 1:
             return []
         fast = self.ema_fast
         slow = self.ema_slow
-        crossed_up = (
-            self.prev_fast is not None
-            and self.prev_fast <= self.prev_slow
-            and fast > slow
-        )
         crossed_down = (
             self.prev_fast is not None
             and self.prev_fast >= self.prev_slow
             and fast < slow
         )
         high = self.high_recent(HIGH_WINDOW)
-        dipped = close * 10000 <= high * (10000 - DIP_BPS)
         cooled = seq - self.last_sell_seq >= COOLDOWN_BARS
 
         if self.qty == 0:
-            in_uptrend = fast > slow and close > slow
-            if in_uptrend and cooled and (crossed_up or dipped):
+            if fast > slow and cooled:
                 notional = self.cash
                 if notional >= 1000000:
                     self.entry_close = close
@@ -134,7 +127,7 @@ class Bot:
             close * 10000 >= self.entry_close * (10000 + GAIN_BPS)
             and close * 10000 <= high * (10000 - GIVEBACK_BPS)
         )
-        cross_exit = crossed_down and close < slow
+        cross_exit = crossed_down
         if stop_hit or drawdown_hit or gave_back or cross_exit:
             self.last_sell_seq = seq
             self.entry_close = None
@@ -156,8 +149,8 @@ class Bot:
                 close = int(bar["c"])
                 self.prev_fast = self.ema_fast
                 self.prev_slow = self.ema_slow
-                self.ema_fast = ema_step(self.ema_fast, close, 8)
-                self.ema_slow = ema_step(self.ema_slow, close, 21)
+                self.ema_fast = ema_step(self.ema_fast, close, FAST_PERIOD)
+                self.ema_slow = ema_step(self.ema_slow, close, SLOW_PERIOD)
                 self.closes.append(close)
         self.apply_account(batch["account"])
         # Re-mark equity with the latest close so the peak tracks marks.
